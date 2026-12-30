@@ -47,10 +47,20 @@ if [ "$BACKEND" = auto ]; then
     if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
         DRIVER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n 1 | tr -d '[:space:]')
         DRIVER_MAJOR=${DRIVER%%.*}
-        CAPABILITY=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d '[:space:]')
+        # The verified archive targets SM86. On multi-GPU hosts the driver may
+        # enumerate an unsupported card first, so accept the install when any
+        # GPU on the system reports compute capability 8.6.
+        CAPABILITIES=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | tr -d '\r')
+        HAS_SM86=0
+        for cap in $CAPABILITIES; do
+            [ "$cap" = "8.6" ] && HAS_SM86=1
+        done
         case "$DRIVER_MAJOR" in ''|*[!0-9]*) echo "Could not read the NVIDIA driver version." >&2; exit 4 ;; esac
         [ "$DRIVER_MAJOR" -ge 580 ] || { echo "CUDA 13 requires NVIDIA driver 580 or newer; found $DRIVER." >&2; exit 4; }
-        [ "$CAPABILITY" = "8.6" ] || { echo "This verified archive targets SM86; detected compute capability ${CAPABILITY:-unknown}." >&2; exit 4; }
+        if [ "$HAS_SM86" -ne 1 ]; then
+            echo "This verified archive targets SM86; no SM86 GPU found (detected compute capabilities: $(printf '%s' "$CAPABILITIES" | tr '\n' ' '))." >&2
+            exit 4
+        fi
         BACKEND=cuda13
     else
         echo "No supported NVIDIA CUDA installation was detected. This release has no CPU-only fallback." >&2
