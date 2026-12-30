@@ -132,6 +132,12 @@ override the derived settings. Advanced `--set` keys include `INK2_PIN_HOST_MIB`
 `INK2_GPU_FETCH`, `INK2_MX_POOL_FRACTION` and `INK2_OFF_MARGIN_MIB`; setting any of them enables
 `INK2_ALLOW_TUNING_OVERRIDE` automatically.
 
+On multi-GPU hosts the CLI runs on the first SM86 GPU it detects, because the prebuilt binaries
+target SM86; an explicit `CUDA_VISIBLE_DEVICES` is respected, and `"gpu": <index>` in
+`~/.config/betelgeuse/config.json` forces a specific card. The selected GPU is what `doctor`
+reports and what context sizing uses, and the engine is pinned to it via `CUDA_VISIBLE_DEVICES`
+unless you set that variable yourself.
+
 An existing checkpoint is reused when it is given with `--path`, set with `BETELGEUSE_MODEL`, or
 found in `~/.local/share/betelgeuse/models/inkling-2-mini`, `~/Models/Inkling-2-Mini` or the current
 directory. Downloads use `.part` files with HTTP Range resume and SHA-256 verification.

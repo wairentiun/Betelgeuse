@@ -284,7 +284,7 @@ def run_command(argv: list[str], check: bool = False) -> subprocess.CompletedPro
         fail(f"could not run {argv[0]}: {exc}")
 
 
-def nvidia_info() -> dict:
+def nvidia_gpus() -> list[dict]:
     try:
         result = subprocess.run([
             "nvidia-smi",
@@ -292,22 +292,53 @@ def nvidia_info() -> dict:
             "--format=csv,noheader,nounits",
         ], text=True, capture_output=True)
     except OSError:
-        return {}
+        return []
     if result.returncode != 0:
+        return []
+    gpus = []
+    for line in result.stdout.splitlines():
+        parts = [item.strip() for item in line.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            gpus.append({
+                "name": parts[0],
+                "compute_cap": parts[1],
+                "vram_mib": int(float(parts[2])),
+                "driver": parts[3],
+            })
+        except ValueError:
+            continue
+    return gpus
+
+
+def select_gpu(gpus: list[dict], config: dict | None = None) -> dict:
+    """Pick the GPU the engine should run on.
+
+    Priority: config "gpu" index, then an existing CUDA_VISIBLE_DEVICES entry,
+    then the first SM86 card (what the prebuilt binaries target), then GPU 0.
+    On multi-GPU hosts this keeps Betelgeuse off unsupported cards that the
+    driver happens to enumerate first.
+    """
+    if not gpus:
         return {}
-    line = result.stdout.splitlines()[0] if result.stdout.strip() else ""
-    parts = [item.strip() for item in line.split(",")]
-    if len(parts) < 4:
-        return {}
-    try:
-        return {
-            "name": parts[0],
-            "compute_cap": parts[1],
-            "vram_mib": int(float(parts[2])),
-            "driver": parts[3],
-        }
-    except ValueError:
-        return {}
+    if config is not None and config.get("gpu") is not None:
+        try:
+            index = int(config["gpu"])
+        except (TypeError, ValueError):
+            warn(f"ignoring invalid config 'gpu' value {config['gpu']!r}")
+        else:
+            if 0 <= index < len(gpus):
+                return gpus[index]
+            warn(f"config 'gpu' index {index} out of range (0-{len(gpus) - 1}); auto-selecting")
+    for part in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(","):
+        part = part.strip()
+        if part.isdigit() and int(part) < len(gpus):
+            return gpus[int(part)]
+    for gpu in gpus:
+        if gpu.get("compute_cap") == "8.6":
+            return gpu
+    return gpus[0]
 
 
 def cpu_info() -> dict:
@@ -354,11 +385,13 @@ def system_ram_gib() -> float:
     return 0.0
 
 
-def hardware() -> dict:
+def hardware(config: dict | None = None) -> dict:
+    gpus = nvidia_gpus()
     return {
         "os": platform.system(),
         "arch": platform.machine(),
-        "gpu": nvidia_info(),
+        "gpu": select_gpu(gpus, config),
+        "gpus": gpus,
         "ram_gib": system_ram_gib(),
         "cpu": cpu_info(),
         "python": platform.python_version(),
@@ -489,6 +522,15 @@ def runtime_env(hw: dict, config: dict, use_oracle: bool) -> dict:
         env["INK2_ORACLE"] = "0"
         env.pop("INK2_ORACLE_CODA", None)
         env.pop("INK2_ORACLE_PRE", None)
+    gpu = hw.get("gpu") or {}
+    gpus = hw.get("gpus") or []
+    if gpu and "CUDA_VISIBLE_DEVICES" not in env:
+        # Pin the engine to the GPU Betelgeuse selected. Multi-GPU hosts
+        # otherwise default to device 0, which the SM86 prebuilts cannot run.
+        for index, candidate in enumerate(gpus):
+            if candidate is gpu:
+                env["CUDA_VISIBLE_DEVICES"] = str(index)
+                break
     overrides = config.get("overrides") or {}
     latent_path = latent_home() / LATENT_FILES[0][0]
     if latent_path.is_file() and sha256(latent_path) == LATENT_FILES[0][1] and "INK2_KV_LATENT" not in overrides:
@@ -786,7 +828,7 @@ def cmd_list(args: argparse.Namespace) -> None:
         say("  qwen4-35b-a3b  not installed  (run: betelgeuse pull qwen4-35b-a3b --repo <hf-repository>)")
     draft = find_sagittarius()
     say(f"  sagittarius-a (Qwen4 DFlash2 draft)  {'installed  ' + str(draft) if draft else 'not installed  (run: betelgeuse pull qwen4-35b-a3b)'}")
-    hw = hardware()
+    hw = hardware(config)
     enabled, reason = oracle_state(hw, config)
     say("Oracle")
     say(f"  routing oracle  {'ready' if enabled else 'not ready'}  {reason}")
@@ -794,7 +836,8 @@ def cmd_list(args: argparse.Namespace) -> None:
 
 def cmd_info(args: argparse.Namespace) -> None:
     if (args.what or "").lower() in QWEN4_ALIASES:
-        hw = hardware()
+        config = load_config()
+        hw = hardware(config)
         shard = find_qwen4_shard()
         draft = find_sagittarius()
         say("qwen4-35b-a3b")
@@ -808,7 +851,7 @@ def cmd_info(args: argparse.Namespace) -> None:
     if args.what != "inkling-2-mini":
         fail(f"unknown model {args.what}; supported: qwen4-35b-a3b, inkling-2-mini")
     config = load_config()
-    hw = hardware()
+    hw = hardware(config)
     model = find_model(args.path, config)
     say("inkling-2-mini")
     say(f"  Source:        {HF}/{MODEL_REPO}")
@@ -824,7 +867,7 @@ def cmd_info(args: argparse.Namespace) -> None:
 
 def cmd_doctor(args: argparse.Namespace) -> None:
     config = load_config()
-    hw = hardware()
+    hw = hardware(config)
     problems = 0
 
     def report(label: str, ok: bool, detail: str, hint: str = "") -> None:
@@ -848,6 +891,9 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     report("model", model is not None, str(model) if model else "not found", "Run: betelgeuse pull inkling-2-mini")
     gpu = hw["gpu"]
     report("GPU", bool(gpu), gpu.get("name", "no NVIDIA GPU detected"), "Native Inkling execution requires NVIDIA CUDA")
+    gpus = hw.get("gpus") or []
+    if len(gpus) > 1:
+        say(f"  ({len(gpus)} GPUs detected; using {gpu.get('name', '?')} — set \"gpu\": <index> in config.json to change)")
     if gpu:
         report("compute capability", gpu["compute_cap"] == "8.6", gpu["compute_cap"], "Prebuilt binaries are SM86; build from source for other GPUs")
         report("driver", gpu["driver"] >= "580", gpu["driver"], "CUDA 13.3 needs driver 580 or newer")
@@ -984,7 +1030,7 @@ def gguf_extra_args(model: Path, draft: Path | None, qwen4: bool) -> list[str]:
     return argv
 
 
-def cmd_run_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | None, qwen4: bool) -> None:
+def cmd_run_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | None, qwen4: bool, config: dict) -> None:
     plan = auto_config(hw, model)
     ctx = args.context or plan["context"]
     threads = choose_threads(hw, args.threads or 0)
@@ -1008,7 +1054,7 @@ def cmd_run_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | 
     if getattr(args, "extra", None):
         argv += args.extra
     say(f"Model: {model.name}  Context: {ctx}  Threads: {threads}  Draft: {'Sagittarius-A' if draft else 'none'}")
-    raise SystemExit(subprocess.run(argv).returncode)
+    raise SystemExit(subprocess.run(argv, env=runtime_env(hw, config, False)).returncode)
 
 
 def cmd_serve_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | None, qwen4: bool, config: dict) -> None:
@@ -1033,11 +1079,11 @@ def cmd_serve_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path 
         argv += args.extra
     say(f"Model: {model.name}  Context: {ctx}  Threads: {threads}  Draft: {'Sagittarius-A' if draft else 'none'}")
     say(f"Starting API on http://{host}:{port}/ ... (Ctrl-C to stop)")
-    raise SystemExit(subprocess.run(argv).returncode)
+    raise SystemExit(subprocess.run(argv, env=runtime_env(hw, config, False)).returncode)
 
 
 def cmd_launch(args: argparse.Namespace) -> None:
-    hw = hardware()
+    hw = hardware(load_config())
     gpu = hw.get("gpu") or {}
     say("BETELGEUSE")
     say("Local inference engine")
@@ -1225,14 +1271,14 @@ def main() -> None:
     if args.command in ("pull", "models", "list", "info", "doctor", "update", "launch"):
         args.func(args)
         return
-    hw = hardware()
+    hw = hardware(config)
     kind, model_path, draft_path = resolve_target(getattr(args, "what", ""), config, getattr(args, "path", None))
     if kind != "inkling":
         qwen4 = kind == "qwen4" or "qwen4" in model_path.name.lower()
         if args.command == "serve":
             cmd_serve_gguf(args, hw, model_path, draft_path, qwen4, config)
         else:
-            cmd_run_gguf(args, hw, model_path, draft_path, qwen4)
+            cmd_run_gguf(args, hw, model_path, draft_path, qwen4, config)
         return
     use_oracle, reason = oracle_state(hw, config)
     if getattr(args, "no_oracle", False):

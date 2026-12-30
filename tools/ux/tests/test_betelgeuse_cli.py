@@ -212,7 +212,61 @@ class ConfigTest(unittest.TestCase):
 class HardwareProbeTest(unittest.TestCase):
     def test_nvidia_smi_is_optional(self):
         with patch.object(module.subprocess, "run", side_effect=FileNotFoundError):
-            self.assertEqual(module.nvidia_info(), {})
+            self.assertEqual(module.nvidia_gpus(), [])
+
+    def test_hardware_without_nvidia(self):
+        with patch.object(module.subprocess, "run", side_effect=FileNotFoundError):
+            hw = module.hardware()
+        self.assertEqual(hw["gpu"], {})
+        self.assertEqual(hw["gpus"], [])
+
+
+GPUS = [
+    {"name": "Tesla V100-PCIE-32GB", "compute_cap": "7.0", "vram_mib": 32768, "driver": "580.196.07"},
+    {"name": "NVIDIA GeForce RTX 3060", "compute_cap": "8.6", "vram_mib": 12288, "driver": "580.196.07"},
+]
+
+
+class GpuSelectionTest(unittest.TestCase):
+    def test_prefers_sm86_over_earlier_gpu(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(module.select_gpu(GPUS)["name"], "NVIDIA GeForce RTX 3060")
+
+    def test_config_index_overrides_detection(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(module.select_gpu(GPUS, {"gpu": 0})["name"], "Tesla V100-PCIE-32GB")
+
+    def test_cuda_visible_devices_respected(self):
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}):
+            self.assertEqual(module.select_gpu(GPUS)["name"], "Tesla V100-PCIE-32GB")
+
+    def test_invalid_config_gpu_falls_back(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(module.select_gpu(GPUS, {"gpu": 9})["name"], "NVIDIA GeForce RTX 3060")
+
+    def test_falls_back_to_first_without_sm86(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(module.select_gpu(GPUS[:1])["name"], "Tesla V100-PCIE-32GB")
+
+    def test_empty_gpu_list(self):
+        self.assertEqual(module.select_gpu([]), {})
+
+
+class RuntimeGpuPinTest(unittest.TestCase):
+    def test_pins_selected_gpu(self):
+        with patch.dict(os.environ, {}, clear=True):
+            env = module.runtime_env({"gpu": GPUS[1], "gpus": GPUS}, {}, False)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "1")
+
+    def test_keeps_user_set_cuda_visible_devices(self):
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1"}):
+            env = module.runtime_env({"gpu": GPUS[1], "gpus": GPUS}, {}, False)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
+
+    def test_no_pin_without_gpu(self):
+        with patch.dict(os.environ, {}, clear=True):
+            env = module.runtime_env({"gpu": {}, "gpus": []}, {}, False)
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
 
 
 class CommandMappingTest(unittest.TestCase):
